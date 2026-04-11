@@ -103,8 +103,27 @@ No setup required.
 
 * Developed using Git for source control
 * Repository was kept private until after the deadline
-* No changes were made post-deadline
+* The version submitted is commit `317e27f`. Later changes are listed below
 * Hosted via GitHub Pages
+
+---
+
+## <img src="icons/wrench.svg" width="20" height="20" alt=""> Since the Challenge (v1.5.0)
+
+The board and the menu look the same. What changed is underneath:
+
+| At 1280 x 860 | Before | Now |
+| --- | --- | --- |
+| Draw calls per frame | 149 | 23 |
+| Draw calls per second on an idle board | about 8,400 | 0 |
+
+* Render on demand.
+* Everything on the board that shares a material is merged into one mesh, and so is each pawn
+* The animated menu background pauses behind the board
+* Leaving a game releases its WebGL context, listeners and timers
+* Pawns hop from tile to tile, and pawns on one tile stand side by side
+* With two players, a pawn no longer captures the other colour of its own player
+* A tile with an opponent on it can be chosen by clicking the opponent, and turning the board no longer counts as a click
 
 ---
 

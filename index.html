@@ -101,6 +101,12 @@
                 }
             }
 
+            /* The board covers these, so they need not be animated once it has faded in. */
+            .playing :is(#bg-layer, #noise-layer, #particles-container) {
+                visibility: hidden;
+                transition: visibility 0s 0.4s;
+            }
+
             /* --- 3. SCREEN MANAGEMENT --- */
             .screen {
                 position: absolute;
@@ -599,7 +605,7 @@
         <script type="importmap">
             {
                 "imports": {
-                    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                    "three": "https://unpkg.com/three@0.160.0/build/three.module.min.js",
                     "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
                 }
             }
@@ -613,16 +619,35 @@
 
             import * as THREE from 'three';
             import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+            import {mergeGeometries} from 'three/addons/utils/BufferGeometryUtils.js';
 
             const BoardConfig = {tileSize: 4, tileHeight: 0.6, offset: 4.2};
+
+            function roundedRect(w, h, r) {
+                const s = new THREE.Shape();
+                const x = -w / 2, y = -h / 2;
+                s.moveTo(x, y + r);
+                s.lineTo(x, y + h - r);
+                s.quadraticCurveTo(x, y + h, x + r, y + h);
+                s.lineTo(x + w - r, y + h);
+                s.quadraticCurveTo(x + w, y + h, x + w, y + h - r);
+                s.lineTo(x + w, y + r);
+                s.quadraticCurveTo(x + w, y, x + w - r, y);
+                s.lineTo(x + r, y);
+                s.quadraticCurveTo(x, y, x, y + r);
+                return s;
+            }
 
             // --- Shared 3D Assets (Optimization) ---
             class SharedAssets {
                 static geometries = {
-                    pawnBase: new THREE.CylinderGeometry(1, 1.2, 0.3, 32),
-                    pawnBody: new THREE.CylinderGeometry(0.3, 0.9, 1.4, 32),
-                    pawnHead: new THREE.SphereGeometry(0.7, 32, 32),
-                    cylinder: new THREE.CylinderGeometry(1.6, 1.6, 0.1, 32)
+                    pawn: mergeGeometries([
+                        new THREE.CylinderGeometry(1, 1.2, 0.3, 32).translate(0, 0.15, 0),
+                        new THREE.CylinderGeometry(0.3, 0.9, 1.4, 32).translate(0, 1, 0),
+                        new THREE.SphereGeometry(0.7, 32, 32).translate(0, 2.1, 0)
+                    ]),
+                    cylinder: new THREE.CylinderGeometry(1.6, 1.6, 0.1, 32),
+                    target: new THREE.ExtrudeGeometry(roundedRect(4, 4, 0.5), {depth: 0.2, bevelEnabled: false}).center()
                 };
 
                 static materials = {
@@ -691,23 +716,15 @@
                     this.color = color;
                     this.id = id;
                     this.logicalPos = -1;
-                    this.mesh = new THREE.Group();
-                    this.mesh.userData = {isPawn: true, parent: this};
                     this.mat = SharedAssets.getPawnMaterial(color);
-
-                    const base = new THREE.Mesh(SharedAssets.geometries.pawnBase, this.mat);
-                    base.position.y = 0.15;
-                    base.castShadow = true;
-                    const body = new THREE.Mesh(SharedAssets.geometries.pawnBody, this.mat);
-                    body.position.y = 1.0;
-                    const head = new THREE.Mesh(SharedAssets.geometries.pawnHead, this.mat);
-                    head.position.y = 2.1;
-
-                    this.mesh.add(base, body, head);
+                    this.mesh = new THREE.Mesh(SharedAssets.geometries.pawn, this.mat);
+                    this.mesh.userData = {pawn: this};
+                    this.mesh.castShadow = true;
                     this.mesh.scale.set(0.85, 0.85, 0.85);
                 }
 
                 setHighlight(active) {
+                    this.isHighlighted = active;
                     this.mat.emissive.setHex(active ? 0x888888 : 0x000000);
                     this.mat.emissiveIntensity = active ? 0.5 : 0;
                     this.mesh.scale.setScalar(active ? 1.1 : 0.85);
@@ -717,14 +734,35 @@
             class BoardBuilder {
                 static build(scene, homePositions) {
                     const group = new THREE.Group();
-                    const plate = this.extrude(this.rect(68, 68, 3), SharedAssets.materials.wood, 1.2);
+                    const plate = this.extrude(roundedRect(68, 68, 3), SharedAssets.materials.wood, 1.2);
                     plate.position.y = -0.6;
                     group.add(plate);
 
                     const order = ['green', 'yellow', 'blue', 'red'];
                     const rots = [0, -Math.PI / 2, Math.PI, Math.PI / 2];
                     order.forEach((c, i) => this.quad(group, c, rots[i], homePositions));
-                    scene.add(group);
+                    this.merge(group).forEach((mesh) => scene.add(mesh));
+                }
+
+                // Batch static geometry by material.
+                static merge(group) {
+                    const geometriesByMaterial = new Map();
+                    group.updateMatrixWorld(true);
+                    group.traverse((object) => {
+                        if (object.isMesh) {
+                            // Normalize geometry indices before merging.
+                            const geometry = object.geometry.index ? object.geometry.toNonIndexed() : object.geometry.clone();
+                            geometry.applyMatrix4(object.matrixWorld);
+                            geometriesByMaterial.set(object.material, [...(geometriesByMaterial.get(object.material) ?? []), geometry]);
+                        }
+                    });
+
+                    return Array.from(geometriesByMaterial, ([material, geometries]) => {
+                        const mesh = new THREE.Mesh(mergeGeometries(geometries), material);
+                        mesh.receiveShadow = true;
+                        mesh.matrixAutoUpdate = false;
+                        return mesh;
+                    });
                 }
 
                 static quad(parent, colorName, rot, homePosMap) {
@@ -732,10 +770,10 @@
                     const off = BoardConfig.offset;
                     const matColor = SharedAssets.getMaterial(colorName);
 
-                    const b = this.extrude(this.rect(6 * off - 0.2, 6 * off - 0.2, 1.5), matColor, 0.6);
+                    const b = this.extrude(roundedRect(6 * off - 0.2, 6 * off - 0.2, 1.5), matColor, 0.6);
                     b.position.set(-4.5 * off, 0.3, -4.5 * off);
 
-                    const bW = this.extrude(this.rect(6 * off * 0.7, 6 * off * 0.7, 1), SharedAssets.materials.white, 0.7);
+                    const bW = this.extrude(roundedRect(6 * off * 0.7, 6 * off * 0.7, 1), SharedAssets.materials.white, 0.7);
                     bW.position.set(-4.5 * off, 0.35, -4.5 * off);
                     q.add(b, bW);
 
@@ -759,7 +797,7 @@
                             else if (r === -1 && i === 4) mat = matColor;
                             else if (r === 1 && i === 2) mat = SharedAssets.getMaterial('safe');
 
-                            const t = this.extrude(this.rect(4, 4, 0.5), mat, 0.6);
+                            const t = this.extrude(roundedRect(4, 4, 0.5), mat, 0.6);
                             t.position.set(x, 0.3, r * off);
                             q.add(t);
                         }
@@ -775,21 +813,6 @@
 
                     q.rotation.y = rot;
                     parent.add(q);
-                }
-
-                static rect(w, h, r) {
-                    const s = new THREE.Shape();
-                    const x = -w / 2, y = -h / 2;
-                    s.moveTo(x, y + r);
-                    s.lineTo(x, y + h - r);
-                    s.quadraticCurveTo(x, y + h, x + r, y + h);
-                    s.lineTo(x + w - r, y + h);
-                    s.quadraticCurveTo(x + w, y + h, x + w, y + h - r);
-                    s.lineTo(x + w, y + r);
-                    s.quadraticCurveTo(x + w, y, x + w - r, y);
-                    s.lineTo(x + r, y);
-                    s.quadraticCurveTo(x, y, x, y + r);
-                    return s;
                 }
 
                 static extrude(s, m, d) {
@@ -820,6 +843,11 @@
                     this.diceValues = [];
                     this.targetMarkers = [];
                     this.isCpuProcessing = false;
+                    this.isMoving = false;
+                    this.timers = new Set();
+                    this.animations = new Set();
+                    this.frame = null;
+                    this.listeners = new AbortController();
 
                     if (Game.CONFIG.players === 4) {
                         this.players = [
@@ -837,7 +865,8 @@
 
                     this.initThree();
                     this.initUI();
-                    this.animate();
+                    this.requestRender();
+                    document.body.classList.add('playing');
                 }
 
                 get currentPlayer() {
@@ -856,6 +885,7 @@
                     this.camera.lookAt(0, 0, 0);
 
                     this.renderer = new THREE.WebGLRenderer({antialias: true, alpha: true});
+                    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
                     this.renderer.setSize(width, height);
                     this.renderer.shadowMap.enabled = true;
                     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -863,6 +893,7 @@
 
                     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
                     this.controls.enableDamping = true;
+                    this.controls.addEventListener('change', () => this.requestRender());
 
                     const dl = new THREE.DirectionalLight(0xffffff, 1.5);
                     dl.position.set(30, 50, 30);
@@ -922,9 +953,19 @@
                         p2Hud: document.getElementById('p2-hud')
                     };
 
-                    this.clickHandler = (e) => this.onClick(e);
-                    window.addEventListener('click', this.clickHandler);
-                    window.addEventListener('resize', () => this.onResize());
+                    // Ignore clicks after rotating the board.
+                    const canvas = this.renderer.domElement;
+                    const options = {signal: this.listeners.signal};
+                    let pressedAt = {x: 0, y: 0};
+                    canvas.addEventListener('pointerdown', (e) => {
+                        pressedAt = {x: e.clientX, y: e.clientY};
+                    }, options);
+                    canvas.addEventListener('click', (e) => {
+                        if (Math.hypot(e.clientX - pressedAt.x, e.clientY - pressedAt.y) < 8) {
+                            this.onClick(e);
+                        }
+                    }, options);
+                    window.addEventListener('resize', () => this.onResize(), options);
 
                     this.updateTurnUI();
                 }
@@ -937,16 +978,63 @@
                         this.camera.updateProjectionMatrix();
                         this.renderer.setSize(width, height);
                         this.fitCamera();
+                        this.requestRender();
                     }
                 }
 
-                animate() {
-                    if (!this.active) {
-                        return;
+                // Render on demand.
+                requestRender() {
+                    if (this.active && this.frame === null) {
+                        this.frame = requestAnimationFrame((time) => this.render(time));
                     }
-                    requestAnimationFrame(() => this.animate());
+                }
+
+                render(time) {
+                    this.frame = null;
+                    this.animations.forEach((animation) => animation(time));
+                    // Damping triggers redraws until the camera stops.
                     this.controls.update();
                     this.renderer.render(this.scene, this.camera);
+                    if (this.animations.size > 0) {
+                        this.requestRender();
+                    }
+                }
+
+                // Timers that end with the game
+                later(callback, delay) {
+                    const timer = setTimeout(() => {
+                        this.timers.delete(timer);
+                        callback();
+                    }, delay);
+                    this.timers.add(timer);
+                }
+
+                // Hop through the points, one after the other
+                movePawn(pawn, points, duration) {
+                    return new Promise((resolve) => {
+                        const from = pawn.mesh.position.clone();
+                        let start = null;
+                        let index = 0;
+                        const animation = (time) => {
+                            start ??= time;
+                            while (time - start >= duration && index < points.length) {
+                                from.copy(points[index]);
+                                index++;
+                                start += duration;
+                            }
+                            if (index === points.length) {
+                                pawn.mesh.position.copy(from);
+                                this.animations.delete(animation);
+                                resolve();
+                                return;
+                            }
+                            const progress = (time - start) / duration;
+                            pawn.mesh.position.lerpVectors(from, points[index], progress);
+                            pawn.mesh.position.y += Math.sin(progress * Math.PI) * 1.5;
+                        };
+                        this.animations.add(animation);
+                        this.requestRender();
+                    });
                 }
 
                 updateTurnUI() {
@@ -966,13 +1054,14 @@
                     this.diceValues = [];
                     this.clearTargets();
                     this.pawns.forEach((pawn) => pawn.setHighlight(false));
+                    this.requestRender();
 
                     this.updateHudVisuals(displayColor);
 
                     if (p.type === 'cpu') {
                         this.isCpuProcessing = true;
                         this.els.diceBtn.disabled = true;
-                        setTimeout(() => this.rollDice(this.els.diceBtn, true), 1000);
+                        this.later(() => this.rollDice(this.els.diceBtn, true), 1000);
                     } else {
                         this.isCpuProcessing = false;
                     }
@@ -1017,6 +1106,10 @@
                         this.diceValues = [];
 
                         const interval = setInterval(() => {
+                            if (!this.active) {
+                                clearInterval(interval);
+                                return;
+                            }
                             for (let i = 1; i <= count; i++) {
                                 const span = btn.querySelector(`span:nth-child(${i})`);
                                 if (span) {
@@ -1076,7 +1169,7 @@
                     const unusedDice = this.diceValues.filter((d) => !d.used);
 
                     if (unusedDice.length === 0) {
-                        setTimeout(() => this.endTurn(), 500);
+                        this.later(() => this.endTurn(), 500);
                         return;
                     }
 
@@ -1093,10 +1186,10 @@
                     });
 
                     if (!movePossible) {
-                        setTimeout(() => this.endTurn(), 1000);
+                        this.later(() => this.endTurn(), 1000);
                     } else {
                         if (pObj.type === 'cpu') {
-                            setTimeout(() => this.handleCpuTurn(), 1000);
+                            this.later(() => this.handleCpuTurn(), 1000);
                         } else {
                             activePawns.forEach((p) => {
                                 let canMove = false;
@@ -1110,6 +1203,7 @@
                                 }
                                 p.setHighlight(canMove);
                             });
+                            this.requestRender();
                         }
                     }
                 }
@@ -1135,7 +1229,7 @@
                             score += 50;
                         }
                         if (globalTarget !== null && !this.isSafeTile(globalTarget)) {
-                            const enemy = this.pawns.find((e) => e.color !== pawn.color && this.getGlobalPos(e) === globalTarget);
+                            const enemy = this.pawns.find((e) => !this.currentPlayer.controlledColors.includes(e.color) && this.getGlobalPos(e) === globalTarget);
                             if (enemy) {
                                 score += 100;
                             }
@@ -1191,13 +1285,13 @@
                     return true;
                 }
 
-                executeMove(pawn, steps, diceConsumed) {
+                async executeMove(pawn, steps, diceConsumed) {
                     this.clearTargets();
+                    this.pawns.forEach((p) => p.setHighlight(false));
+                    this.isMoving = true;
 
-                    if (pawn.logicalPos === -1) {
-                        pawn.logicalPos = 0;
-                    }
-                    else pawn.logicalPos += steps;
+                    const start = pawn.logicalPos;
+                    pawn.logicalPos = start === -1 ? 0 : start + steps;
 
                     diceConsumed.forEach((d) => {
                         d.used = true;
@@ -1207,24 +1301,31 @@
                         }
                     });
 
-                    const myGlobal = this.getGlobalPos(pawn);
-                    let captured = false;
+                    const duration = window.game.userSettings.fastAnim ? 80 : 200;
+                    const points = [];
+                    for (let i = start + 1; i < pawn.logicalPos; i++) {
+                        points.push(this.mapper.getVector(pawn.color, i));
+                    }
+                    points.push(this.getRestingPoint(pawn));
+                    await this.movePawn(pawn, points, duration);
 
+                    const myGlobal = this.getGlobalPos(pawn);
                     if (myGlobal !== null && !this.isSafeTile(myGlobal)) {
-                        const enemies = this.pawns.filter((p) => p.color !== pawn.color && this.getGlobalPos(p) === myGlobal);
-                        enemies.forEach((enemy) => {
-                            enemy.logicalPos = -1;
-                            this.updatePawnPos(enemy);
-                        });
+                        const enemies = this.pawns.filter((p) => !this.currentPlayer.controlledColors.includes(p.color) && this.getGlobalPos(p) === myGlobal);
                         if (enemies.length > 0) {
-                            captured = true;
                             if (window.game.userSettings.sfx) {
                                 window.game.audioEngine.playTone(800, 'sawtooth', 0.2);
                             }
+                            enemies.forEach((enemy) => {
+                                enemy.logicalPos = -1;
+                            });
+                            await Promise.all(enemies.map((enemy) => this.movePawn(enemy, [this.getRestingPoint(enemy)], duration * 3)));
                         }
                     }
 
-                    this.updatePawnPos(pawn);
+                    this.pawns.forEach((p) => p.mesh.position.copy(this.getRestingPoint(p)));
+                    this.requestRender();
+                    this.isMoving = false;
 
                     const homePawns = this.pawns.filter((p) => p.color === pawn.color && p.logicalPos === 57);
                     if (homePawns.length === 4) {
@@ -1237,7 +1338,7 @@
                 }
 
                 onClick(e) {
-                    if (this.currentPlayer.type !== 'human' || this.isCpuProcessing) {
+                    if (this.currentPlayer.type !== 'human' || this.isCpuProcessing || this.isMoving) {
                         return;
                     }
 
@@ -1247,21 +1348,16 @@
                         -((e.clientY - rect.top) / rect.height) * 2 + 1
                     );
 
+                    // Skip immovable pawns during hit testing.
                     this.raycaster.setFromCamera(mouse, this.camera);
-                    const hits = this.raycaster.intersectObjects(this.scene.children, true);
+                    const movable = this.pawns.filter((p) => p.isHighlighted).map((p) => p.mesh);
+                    const [hit] = this.raycaster.intersectObjects([...movable, ...this.targetMarkers], false);
 
-                    if (hits.length > 0) {
-                        let obj = hits[0].object;
-                        while (obj.parent && !obj.userData.isPawn && !obj.userData.isTarget) obj = obj.parent;
-
-                        if (obj.userData.isPawn) {
-                            const pawn = this.pawns.find((p) => p.mesh === obj);
-                            if (this.currentPlayer.controlledColors.includes(pawn.color) && pawn.mesh.scale.x > 1.0) {
-                                this.selectPawn(pawn);
-                            }
-                        } else if (obj.userData.isTarget) {
-                            this.executeMove(obj.userData.moveData.pawn, obj.userData.moveData.steps, obj.userData.moveData.diceConsumed);
-                        }
+                    if (hit?.object.userData.pawn) {
+                        this.selectPawn(hit.object.userData.pawn);
+                    } else if (hit) {
+                        const {pawn, steps, diceConsumed} = hit.object.userData.moveData;
+                        this.executeMove(pawn, steps, diceConsumed);
                     }
                 }
 
@@ -1285,10 +1381,7 @@
                 }
 
                 spawnTarget(pawn, steps, diceConsumed) {
-                    const shape = BoardBuilder.rect(4, 4, 0.5);
-                    const geo = new THREE.ExtrudeGeometry(shape, {depth: 0.2, bevelEnabled: false});
-                    geo.center();
-                    const mesh = new THREE.Mesh(geo, SharedAssets.materials.target);
+                    const mesh = new THREE.Mesh(SharedAssets.geometries.target, SharedAssets.materials.target);
                     mesh.rotation.x = -Math.PI / 2;
 
                     let vec;
@@ -1301,25 +1394,46 @@
                     mesh.position.copy(vec);
                     mesh.position.y += 0.25;
 
-                    mesh.userData = {isTarget: true, moveData: {pawn, steps, diceConsumed}};
+                    mesh.userData = {moveData: {pawn, steps, diceConsumed}};
                     this.scene.add(mesh);
                     this.targetMarkers.push(mesh);
+                    this.requestRender();
                 }
 
                 clearTargets() {
                     this.targetMarkers.forEach((m) => this.scene.remove(m));
                     this.targetMarkers = [];
+                    this.requestRender();
                 }
 
                 updatePawnPos(p) {
-                    let vec = (p.logicalPos === -1) ? this.homePositions[p.color][p.id].clone() : this.mapper.getVector(p.color, p.logicalPos);
-                    const others = this.pawns.filter((op) => op !== p && op.logicalPos === p.logicalPos && op.color === p.color && p.logicalPos !== -1);
-                    if (others.length) {
-                        vec.x += (Math.random() * 1.5 - 0.75);
-                        vec.z += (Math.random() * 1.5 - 0.75);
-                    }
-                    p.mesh.position.copy(vec);
+                    p.mesh.position.copy(this.getRestingPoint(p));
                     p.setHighlight(false);
+                }
+
+                // Pawns that share a tile stand in a ring, and those that are home gather in their own triangle.
+                getRestingPoint(p) {
+                    if (p.logicalPos === -1) {
+                        return this.homePositions[p.color][p.id].clone();
+                    }
+
+                    const point = this.mapper.getVector(p.color, p.logicalPos);
+                    if (p.logicalPos === 57) {
+                        const [x, y] = this.mapper.getRot(-1, 0, LudoMapper.ROTATION_STEPS[p.color]);
+                        point.x += x * 4 + (p.id % 2 === 0 ? -1 : 1);
+                        point.z += y * 4 + (p.id < 2 ? -1 : 1);
+                        return point;
+                    }
+
+                    const globalPos = this.getGlobalPos(p);
+                    const group = this.pawns.filter((other) => globalPos === null ? other.color === p.color && other.logicalPos === p.logicalPos : this.getGlobalPos(other) === globalPos);
+                    if (group.length > 1) {
+                        const angle = group.indexOf(p) / group.length * Math.PI * 2;
+                        const radius = group.length === 2 ? 1 : 1.3;
+                        point.x += Math.cos(angle) * radius;
+                        point.z += Math.sin(angle) * radius;
+                    }
+                    return point;
                 }
 
                 getGlobalPos(pawn) {
@@ -1335,13 +1449,30 @@
                 }
 
                 resetGame() {
-                    this.active = false;
                     document.getElementById('winner-modal').classList.remove('active');
                     document.getElementById('setup-modal').classList.add('active');
-                    this.container.innerHTML = '';
-                    // Clean up listeners
-                    window.removeEventListener('click', this.clickHandler);
-                    window.ludoGame = null;
+                    this.dispose();
+                }
+
+                // Browsers allow only a few WebGL contexts, so a finished game has to give its own back.
+                dispose() {
+                    this.active = false;
+                    cancelAnimationFrame(this.frame);
+                    this.timers.forEach((timer) => clearTimeout(timer));
+                    this.listeners.abort();
+                    this.controls.dispose();
+                    this.scene.traverse((object) => {
+                        object.geometry?.dispose();
+                        object.material?.dispose();
+                        object.shadow?.dispose();
+                    });
+                    this.renderer.dispose();
+                    this.renderer.forceContextLoss();
+                    this.renderer.domElement.remove();
+                    document.body.classList.remove('playing');
+                    if (window.ludoGame === this) {
+                        window.ludoGame = null;
+                    }
                 }
             }
 
@@ -1647,10 +1778,8 @@
                 startGame() {
                     this.closeModal();
                     this.navigateTo('game-screen');
-                    if (window.ludoGame) {
-                        document.getElementById('canvas-container').innerHTML = '';
-                    }
                     setTimeout(() => {
+                        window.ludoGame?.dispose();
                         window.ludoGame = new LudoGame('canvas-container');
                     }, 50);
                 }
@@ -1661,11 +1790,7 @@
                     this.pendingModalAction = () => {
                         this.closeModal();
                         this.navigateTo('home-screen');
-                        if (window.ludoGame) {
-                            window.ludoGame.active = false;
-                        }
-                        window.ludoGame = null;
-                        document.getElementById('canvas-container').innerHTML = '';
+                        window.ludoGame?.dispose();
                     };
                     this.openModal('overlay-modal');
                 }
@@ -1710,7 +1835,7 @@
             <div class="btn interactive" data-action="open-modal" data-value="settings-screen">Settings</div>
             <div class="btn interactive" data-action="navigate" data-value="help-screen">Help</div>
             <div class="btn interactive" data-action="navigate" data-value="about-screen">About</div>
-            <div class="version-text">v1.4.0 &copy; <span class="copyright-year">2023</span></div>
+            <div class="version-text">v1.5.0 &copy; <span class="copyright-year">2023</span></div>
         </section>
 
         <!-- 3. GAME HUD -->
@@ -1807,7 +1932,7 @@
             <div class="content-card text-center">
                 <button class="close-btn interactive" data-action="navigate" data-value="home-screen">&times;</button>
                 <h2>About</h2>
-                <p class="text-muted">Ver: 1.4.0</p>
+                <p class="text-muted">Ver: 1.5.0</p>
                 <p>A classic Ludo experience built with Three.js.</p>
             </div>
         </section>
